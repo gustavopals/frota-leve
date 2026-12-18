@@ -1,144 +1,59 @@
-# CLAUDE.md
+# Frota Leve
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+SaaS multi-tenant de gestão de frotas para empresas brasileiras. Visão do produto em `IDEIA.MD`; plano em
+`ROADMAP.MD` (leia a seção da tarefa antes de começar, ali estão as subtarefas e os critérios de aceite).
 
-## Project Overview
+## Deploy
 
-**Frota Leve** (future brand: Frotafy) is a multi-tenant SaaS platform for fleet management, targeting Brazilian companies. See `IDEIA.MD` for full product vision and `ROADMAP.MD` for the detailed development plan (~295 subtasks across 6 phases).
+Um push na `main` faz deploy de produção: `.github/workflows/deploy.yml` (`on: push: branches: [main]`) gera as
+imagens e sobe a stack no servidor via SSH. Por isso todo trabalho vai em branch e entra por PR; nunca dê push
+direto na `main`. O `.claude/settings.json` bloqueia esse push e o reset do banco.
 
-## Architecture
-
-TypeScript monorepo using **npm workspaces** + **Turborepo**. Node.js >= 20, npm >= 10.
-
-```
-apps/api         Express 4 + Prisma backend
-apps/web         Angular 21 + PO-UI 21 frontend
-apps/mobile      PWA placeholder (TASK 4.1)
-packages/database  Prisma schema, migrations, seeds, Docker services
-packages/shared    Enums, Zod DTOs, types, utils, constants — used by both api and web
-packages/ai        AI integration placeholder (TASK 3.1)
-```
-
-**Path aliases** (`tsconfig.base.json`): `@frota-leve/shared`, `@frota-leve/database`, `@frota-leve/ai`
-
-`@frota-leve/database` re-exports the Prisma client singleton (`prisma`) and all Prisma-generated types. Always import from this alias, never from `@prisma/client` directly.
-
-### API Module Pattern (`apps/api/src/modules/<feature>/`)
-
-- `<feature>.routes.ts` — Express router, wires middleware + controller methods
-- `<feature>.controller.ts` — request handlers; each controller class defines a private `getActorContext(req)` returning `{ tenantId, tenantPlan, userId, ipAddress, userAgent }`
-- `<feature>.service.ts` — business logic, always scoped by `tenantId`; check plan limits via `PLAN_LIMITS` from `@frota-leve/shared`
-- `<feature>.validators.ts` — Zod schemas exported as both schema and inferred type (`type XInput = z.infer<typeof xSchema>`)
-- `<feature>.types.ts` — module-specific types not in shared
-
-**Middleware order**: `requestId → rateLimiter → morgan → body parsing → routes → errorHandler`
-
-**Auth flow**: `authenticate` (JWT) → `tenantMiddleware` → `authorize(...roles)`
-
-**`validate` middleware** usage in routes:
-
-```ts
-router.post('/', authenticate, tenantMiddleware, validate(createSchema, 'body'), controller.create);
-```
-
-**File uploads**: use the `upload` middleware from `src/middlewares/upload.ts` (multer). Several modules (vehicles, drivers, fines) support CSV/XLSX import via `POST /import?preview=true|false`.
-
-**Background schedulers**: modules with time/mileage-based alerts (maintenance, documents, tires) have a `<feature>-alert.scheduler.ts` that runs on a daily interval. Start schedulers in `server.ts`.
-
-**API base prefix**: all routes are under `/api/v1/`.
-
-### Angular Architecture (Standalone — Angular 21)
-
-Zero NgModules. All components are standalone by default.
-
-- **No `standalone: true`** — default in Angular 21. Never add `standalone: false`
-- **No NgModules** — use `*.routes.ts` with exported `Routes` arrays
-- **Imports**: list all dependencies in `imports: [...]` in `@Component`
-- **Guards/Interceptors**: functional (`CanActivateFn`, `HttpInterceptorFn`)
-- **Signal APIs**: `input()`, `output()`, `viewChild()` — never `@Input`, `@Output`, `@ViewChild`
-- **DI**: `inject()`, not constructor parameters
-- **Lazy loading**: `loadChildren: () => import('./feature.routes').then(m => m.FEATURE_ROUTES)`
-- **Change Detection**: prefer `ChangeDetectionStrategy.OnPush`
-
-**Frontend feature structure** (`app/features/<feature>/`):
-
-- `<feature>.routes.ts` — `Routes` array constant
-- `<feature>.service.ts` — HTTP calls via `ApiService` (inject from `core/services/api`)
-- `<feature>.types.ts`, `<feature>.constants.ts`, `<feature>.utils.ts` — domain types/data
-
-**`ApiService`** (`core/services/api`) wraps all HTTP verbs. Use it for all API calls. Use `HttpClient` directly only for file uploads (FormData) and blob downloads.
-
-**Interceptors** (wired in `app.config.ts`):
-
-- `authInterceptor` — attaches `Authorization: Bearer <token>`
-- `tenantInterceptor` — attaches tenant header
-- `errorInterceptor` — global HTTP error handling
-
-**Role-protected routes**: use `roleGuard` with `data: { roles: ['OWNER', 'ADMIN', ...] }`.
-
-## Key Commands
+## Comandos
 
 ```bash
-npm run dev                        # All workspaces
-npm run dev:backend                # API + DB services
-npm run services:up/down           # PostgreSQL + Redis containers
-npm run db:migrate -- --name <n>  # Create & run migration
-npm run db:seed / db:reset         # Seed / reset DB
-npm run build / test / type-check  # Full monorepo
+npm run dev:backend                # API + serviços (PostgreSQL e Redis)
+npm run services:up                # sobe só os containers (services:down para parar)
+npm run db:migrate -- --name <n>   # cria e aplica migration
+npm run build | test | lint | type-check   # monorepo inteiro (Turborepo)
+cd apps/api && npx jest caminho/arquivo.spec.ts   # um teste (e2e: --config jest.e2e.config.cjs)
 ```
 
-Workspace-specific: `npm run <cmd> --workspace=apps/api`
+O lint da API roda com `--max-warnings=0`: aviso também quebra o CI. `db:reset` apaga o banco; só em base local.
 
-Single test: `cd apps/api && npx jest path/to/file.spec.ts` (e2e: `--config jest.e2e.config.cjs`)
+## Armadilhas e decisões
 
-## Conventions
+- Importe o Prisma de `@frota-leve/database`, nunca de `@prisma/client`: o pacote reexporta o singleton e os tipos
+  gerados, e é o único ponto que controla a instância.
+- Todo dado de tenant é filtrado por `tenantId`, porque uma falha aqui vaza dados entre clientes. O controller
+  obtém o contexto por `getActorContext(req)` (privado em cada controller) e o service sempre usa
+  `where: { tenantId }`. Tabela com tenant tem `@@index([tenantId])`.
+- Limites do plano (`PLAN_LIMITS` em `@frota-leve/shared`) são checados no service antes de criar o recurso, com
+  `PlanLimitError`.
+- Cadeia de auth nas rotas: `authenticate` → `tenantMiddleware` → `authorize(...roles)`. Papéis, do maior ao menor:
+  `OWNER > ADMIN > MANAGER > OPERATOR > DRIVER > FINANCIAL > VIEWER`.
+- Os schemas Zod ficam em `packages/shared/src/dtos/` e valem para api e web; a API os aplica com
+  `validate(schema, 'body' | 'query' | 'params')`.
+- Erros usam as classes de `apps/api/src/shared/errors/`; a resposta é `{ success, data?, error?: { code, message, details } }`.
+  Listas paginadas: `{ data, meta: { page, limit, total, totalPages } }`.
+- Variáveis de ambiente são validadas no boot em `apps/api/src/config/env.ts`; ao criar uma, declare lá.
+- Os schedulers de alerta (`<feature>-alert.scheduler.ts`) são iniciados em `server.ts`; um novo precisa ser
+  registrado ali.
+- Upload usa o middleware `upload` (multer) de `src/middlewares/upload.ts`. Importação CSV/XLSX segue o padrão
+  `POST /import?preview=true|false`.
+- Rotas ficam sob `/api/v1/`.
 
-- **TypeScript strict** everywhere
-- **camelCase** vars/functions, **PascalCase** classes/types, **UPPER_SNAKE_CASE** constants/enums
-- **kebab-case** file names and API URLs, **snake_case** DB tables/columns
-- Comments in **Portuguese** (business logic), **English** (infrastructure)
-- Error messages in **Portuguese** (user-facing)
-- Conventional commits: `feat:`, `fix:`, `chore:`, `refactor:`, `docs:`, `test:`
-- Branches: `feature/TASK-ID-descricao`, `fix/TASK-ID-descricao`
-- Tests: `.spec.ts` next to source, `.e2e-spec.ts` for e2e
+### Angular 21 (`apps/web`)
 
-### ESLint Rules
+- Sem NgModules e sem `standalone: true` (é o padrão; nunca `standalone: false`). Rotas lazy por `loadChildren`.
+- Use `input()`, `output()`, `viewChild()` e `inject()`, não os decorators nem o construtor. Guards e interceptors
+  são funcionais; rota por papel usa `roleGuard` com `data: { roles: [...] }`.
+- Chamadas HTTP passam pelo `ApiService` (`core/services/api.ts`). `HttpClient` direto só para upload (FormData) e
+  download de blob.
 
-- `no-explicit-any`: **error** — no `any`
-- `consistent-type-imports`: **warn** — use `import type`
-- `no-console`: **warn** — use Winston logger
+## Convenções
 
-## Multi-Tenancy (Critical)
-
-Every query and endpoint MUST be scoped by `tenantId`:
-
-- **Controllers**: call `this.getActorContext(req)` → `{ tenantId, tenantPlan, userId, ... }`
-- **Services**: always `where: { tenantId }` in Prisma queries
-- **Never** allow cross-tenant data access
-- All tenant-scoped tables have `@@index([tenantId])`
-
-## Key Architectural Decisions
-
-1. **Validation**: Zod schemas in `packages/shared/src/dtos/`, shared by api and web. Backend uses `validate(schema, target)` middleware.
-2. **Error handling**: Custom classes in `apps/api/src/shared/errors/` (`NotFoundError`, `ValidationError`, `UnauthorizedError`, `ForbiddenError`, `ConflictError`, `PlanLimitError`, `TooManyRequestsError`). Response format: `{ success, data?, error?: { code, message, details } }`
-3. **Auth**: JWT (15m) + refresh token (7d) with rotation, blacklisted in Redis. bcryptjs 12 rounds.
-4. **Logging**: Winston with correlation ID. Human-readable dev, JSON prod, silent test.
-5. **Pagination**: `{ data, meta: { page, limit, total, totalPages } }`
-6. **Env config**: `apps/api/src/config/env.ts` validates all vars at boot via Zod.
-7. **Plan limits**: `PLAN_LIMITS` from `@frota-leve/shared` maps `PlanType` → `{ maxVehicles, maxUsers, hasAI, hasAPI, hasTires }`. Services must enforce these before creating resources, throwing `PlanLimitError`.
-
-## User Roles
-
-`OWNER > ADMIN > MANAGER > OPERATOR > DRIVER > FINANCIAL > VIEWER`
-
-Role authorization in routes: `authorize('OWNER', 'ADMIN')`. Frontend guards: `data: { roles: [...] }` with `roleGuard`.
-
-## ROADMAP Task Reference
-
-```
-Monorepo → Backend → Database → Auth → Vehicles/Drivers →
-Fuel/Maintenance/Documents/Fines/Tires/Incidents → Financial/TCO →
-AI (Claude API) → Mobile PWA → Billing (Stripe) → Launch
-```
-
-When starting a task, read the corresponding section in `ROADMAP.MD` for subtasks and acceptance criteria.
+- Arquivos e URLs em kebab-case; tabelas e colunas em snake_case.
+- Comentários em português (regra de negócio) ou inglês (infraestrutura); mensagens ao usuário em português.
+- Commits convencionais (`feat:`, `fix:`, `docs:`...). Branches `feature/TASK-ID-descricao` e `fix/TASK-ID-descricao`.
+- Testes `.spec.ts` ao lado do código e `.e2e-spec.ts` para e2e.
